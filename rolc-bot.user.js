@@ -4,7 +4,7 @@
 // @homepageURL  https://phuthanet-dev.github.io/rolc-bot-install
 // @updateURL    https://phuthanet-dev.github.io/rolc-bot-install/rolc-bot.user.js
 // @downloadURL  https://phuthanet-dev.github.io/rolc-bot-install/rolc-bot.user.js
-// @version      0.1.5
+// @version      0.1.6
 // @description  Screen-reading farm bot for ROL Classic: plays the /mobile/ page with the game's own buttons, walks, drinks potions, empties its bag into the storage and buys
 // @match        https://play-rolc.maxion.gg/*
 // @run-at       document-idle
@@ -5582,6 +5582,78 @@
   else (root.RB = root.RB || {}).mobilechat = api;
 })(typeof RB_ROOT !== 'undefined' ? RB_ROOT : globalThis);
 
+// ---- npctalk.js ----
+// The window of an NPC who speaks to whoever comes near (seen 2026-12-28: Jason, payon 103,63, "[???] Errrrrrr..."). It does not
+// dim the page, so everything looks ready to be used, but neither the chat nor the stick answers until its Next is pressed. Told
+// by its frame and its button, for what he says is always something else. Button mode at 1280x536.
+(function (root) {
+  'use strict';
+
+  const need = (name) => (typeof module === 'object' && module.exports ? require(`./${name}.js`) : root.RB[name]);
+
+  const NEXT = Object.freeze({ x: 739, y: 345 }); // css px
+  // Canvas px: the frame's left edge, the grey sheet left of the words, the white below it, and the button round its word.
+  const EDGE = Object.freeze({ x: 744, ys: Object.freeze([268, 300, 340, 380, 420, 460, 500, 530]), rgb: Object.freeze([229, 235, 252]) });
+  const SHEET = Object.freeze({ x: 758, ys: Object.freeze([270, 300, 340, 380, 420, 460, 476]), rgb: Object.freeze([250, 250, 250]) });
+  const FOOT = Object.freeze({ y: 516, xs: Object.freeze([752, 800, 850, 900, 950, 1000, 1040]), rgb: Object.freeze([255, 255, 255]) });
+  const BUTTON = Object.freeze([[1076, 500], [1140, 500], [1066, 518], [1156, 518]]);
+  const OFF = 2;               // a channel may be off by this much: they were the same in all three captures
+  const BLUER = 60;            // than red: 86 and more
+  const WORDS = Object.freeze({ x0: 764, x1: 1160, y0: 268, y1: 480, step: 2, ink: 128 });
+  const MOST = 12;             // presses in a row; a window that is still there is none that we can close
+  const ANSWER_MS = 3000;      // the game asks its server; pressed again before that, the ground where the window was, or the NPC, would get it
+
+  const pixel = ({ data, width }, x, y) => { const i = (y * width + x) * 4; return [data[i], data[i + 1], data[i + 2]]; };
+  const is = (rgb, want) => rgb.every((v, c) => Math.abs(v - want[c]) <= OFF);
+
+  /** Is the window up, and on top? */
+  function up({ img }) {
+    return EDGE.ys.every((y) => is(pixel(img, EDGE.x, y), EDGE.rgb))
+      && SHEET.ys.every((y) => is(pixel(img, SHEET.x, y), SHEET.rgb))
+      && FOOT.xs.every((x) => is(pixel(img, x, FOOT.y), FOOT.rgb))
+      && BUTTON.every(([x, y]) => { const [r, , b] = pixel(img, x, y); return b - r >= BLUER; });
+  }
+
+  /** What the words look like, to tell one page from another. */
+  function words({ img }) {
+    const ink = [];
+    for (let y = WORDS.y0; y < WORDS.y1; y += WORDS.step) for (let x = WORDS.x0; x < WORDS.x1; x += WORDS.step) {
+      if (Math.max(...pixel(img, x, y)) < WORDS.ink) ink.push(`${x},${y}`);
+    }
+    return ink.join(' ');
+  }
+
+  /** Is it the Kafra who speaks? The errands (mobiledealer.js) answer her: a Next there may use up a ticket. */
+  const hers = (f) => need('mobilestorage').windowIn(f) !== null;
+
+  /** @param {{screen:object, input:object, see?:{up:Function, words:Function, hers:Function}}} env  see: replaced by the tests only */
+  function createTalk({ screen, input, see = { up, words, hers } }) {
+    const until = need('until').createUntil(input);
+    let pressed = 0; // in a row
+
+    return Object.freeze({
+      /**
+       * Presses Next when an NPC's window is up in this look, and waits for what comes of it.
+       * @param {object} f  the look @param {() => boolean} [alive]  false = nothing more is waited for
+       * @returns {Promise<boolean>} was it pressed? Then the look is an old one
+       */
+      async past(f, alive = () => true) {
+        if (!see.up(f)) { pressed = 0; return false; }
+        if (pressed >= MOST || see.hers(f)) return false;
+        pressed++;
+        const page = see.words(f);
+        await input.click(NEXT.x, NEXT.y);
+        await until(() => { const now = screen.grab(); return !alive() || !see.up(now) || see.words(now) !== page; }, ANSWER_MS);
+        return true;
+      },
+    });
+  }
+
+  const api = Object.freeze({ createTalk, up, words, hers, NEXT, MOST });
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else (root.RB = root.RB || {}).npctalk = api;
+})(typeof RB_ROOT !== 'undefined' ? RB_ROOT : globalThis);
+
 // ---- mobilenavi.js ----
 // "Walk to another map" by the game's own chat command "/navi map x/y": the game walks the character there by itself, through
 // the warps, and this watches. The way is ours (navroute.js): the game's own leads over maps where one is killed, so it is asked
@@ -8654,12 +8726,12 @@
    *   (mobiledesk.js), null = no errands: {isHeavy(f): over half of what we can carry, deposit(): see mobiletrip.js, stashDesk({begin,
    *   end, walk}): the panel's jobs at the Kafra, ticks(): another value whenever the user chose something, arrows: {buy, putOn} for
    *   arrowrun.js, potions: {buy} for potionrun.js}.
-   *   The rest (read, readChat, readCount, locate, loadMap, nameMap, seeChat, clock) is replaced by the tests only.
+   *   The rest (read, readChat, readCount, locate, loadMap, nameMap, seeChat, seeTalk, clock) is replaced by the tests only.
    */
   function createMobileHunter({
     screen, input, loadConfig, view, awake, onStatus = () => {}, shop: makeShop = null, eyes: makeEyes = null,
     read = need('mobileread'), readChat = need('chatwatch').readChat, readCount = (f, slot) => need('mobilecount').readCount(f, slot), locate = need('mobilepos'), loadMap = huntMap, nameMap = createMapNamer(looksToWalkTo),
-    seeChat = need('mobilechat'), clock = Date.now,
+    seeChat = need('mobilechat'), seeTalk = need('npctalk'), clock = Date.now,
   }) {
     const UI = need('mobileui'), B = need('mobilebrain'), W = need('mobilewalk'), F = need('foes'), { wary } = need('keepaway');
     let running = false, run = 0;
@@ -8674,6 +8746,7 @@
     let kite = need('kite').createKite(), watch = F.createWatch();
     let guard = need('potions').createPotionGuard(GUARD);
     let quiver = need('chatwatch').createQuiver({ clock });
+    const talk = need('npctalk').createTalk({ screen, input, see: seeTalk });
     let said = [], lastMsg = '';
     let ended = null;                // the last hunt, until its last push or errand is over
     let known = false, other = null; // is it settled that we stand on the map to hunt on; another one the first look named
@@ -8942,6 +9015,15 @@
       return true;
     }
 
+    /** An NPC spoke to us in passing: his window does not dim the page, but as long as it is up we do not walk. @returns {Promise<boolean>} it was in the way of this look */
+    async function spokenTo(f, mine) {
+      if (seeTalk.up(f)) stand(); // no press while the stick is held
+      if (!(await talk.past(f, () => running && run === mine))) return false;
+      say('NPC ทักขวางทาง กด Next ปิดหน้าต่าง');
+      slid(); // the scene looks another one without the window
+      return true;
+    }
+
     /** One look and what follows from it. @param {{trip:object, names:Function}|null} way  set while we are on a trip */
     async function tick(way = null) {
       const mine = run;
@@ -8950,7 +9032,7 @@
       if (!running || run !== mine) return; // stopped meanwhile
       const now = clock();
       const f = screen.grab();
-      if (oddSize(f, now)) return;
+      if (oddSize(f, now) || (await spokenTo(f, mine))) return;
       let seen = { ...lookAt(f, now), errand: Boolean(way), stay: Boolean(way && way.trip.stay) };
       if (stashing && !way) seen = { ...seen, toShop: stashing.due({ heavy, cfg: goesNow(), canWalk: Boolean(route) }) && seen.canWalk };
       if (way) seen = { ...seen, noAmmo: false }; // nothing is shot on the way: an old line, read again
@@ -9390,7 +9472,7 @@
     ['walk', /^เดิน|^กลับ|เปลี่ยนที่|แถวนี้ไม่มีมอน|เดินห่าง|ใกล้ประตูวาร์ป|เดินตามมุม|ตำแหน่งกระโดด/],
     ['fight', /ตี( |$)|^กดตี|^กำลังตี|^เริ่ม|ลูกธนู/],
     ['map', /แมพ|แผนที่/],
-    ['wait', /^รอ|^ไม่เห็น|หลอดเลือด|เลือด|ปุ่ม|^หยุด|ย่อหน้าต่าง/],
+    ['wait', /^รอ|^NPC |^ไม่เห็น|หลอดเลือด|เลือด|ปุ่ม|^หยุด|ย่อหน้าต่าง/],
   ]);
 
   const firstOf = (list, msg) => list.find(([re]) => re.test(msg));
