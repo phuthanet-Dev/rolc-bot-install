@@ -4,7 +4,7 @@
 // @homepageURL  https://phuthanet-dev.github.io/rolc-bot-install
 // @updateURL    https://phuthanet-dev.github.io/rolc-bot-install/rolc-bot.user.js
 // @downloadURL  https://phuthanet-dev.github.io/rolc-bot-install/rolc-bot.user.js
-// @version      0.1.6
+// @version      0.1.7
 // @description  Screen-reading farm bot for ROL Classic: plays the /mobile/ page with the game's own buttons, walks, drinks potions, empties its bag into the storage and buys
 // @match        https://play-rolc.maxion.gg/*
 // @run-at       document-idle
@@ -159,6 +159,27 @@
   const api = Object.freeze({ tidy, same });
   if (typeof module === 'object' && module.exports) module.exports = api;
   else (root.RB = root.RB || {}).dpr = api;
+})(typeof RB_ROOT !== 'undefined' ? RB_ROOT : globalThis);
+
+// ---- pixels.js ----
+// Gives the memory of a picture back at once. A copy of the game's picture is 6 MB, and a hunt takes some three a second. Left to
+// itself the browser clears old ones away late, and the later the more memory the page has: beside 900 MB of a pretend game Firefox
+// let a gigabyte of them lie (measured 2026-12-28).
+(function (root) {
+  'use strict';
+
+  /**
+   * Nothing can be read from them afterwards: they are empty. A browser that cannot do it clears them away in its own time.
+   * @param {{buffer:ArrayBuffer}|null} pixels  the `data` of an ImageData
+   */
+  function free(pixels) {
+    const buffer = pixels && pixels.buffer;
+    if (buffer && buffer.byteLength && typeof buffer.transfer === 'function') buffer.transfer(0);
+  }
+
+  const api = Object.freeze({ free });
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else (root.RB = root.RB || {}).pixels = api;
 })(typeof RB_ROOT !== 'undefined' ? RB_ROOT : globalThis);
 
 // ---- vitals.js ----
@@ -2571,6 +2592,7 @@
         ctx.drawImage(canvas, 0, 0, canvas.width, canvas.height, lb.padX, lb.padY, lb.w, lb.h);
         const px = ctx.getImageData(0, 0, INPUT.w, INPUT.h).data;
         const input = new engine.Tensor('float32', RB.detector.toTensor(px), [1, 3, INPUT.h, INPUT.w]);
+        RB.pixels.free(px);
         const t0 = performance.now();
         const out = await within(session.run({ [session.inputNames[0]]: input }), LOOK_MAX_MS);
         lastMs = Math.round(performance.now() - t0);
@@ -3027,6 +3049,7 @@
 
   const D = (typeof module === 'object' && module.exports) ? require('./dpr.js') : root.RB.dpr;
   const S = (typeof module === 'object' && module.exports) ? require('./stretch.js') : root.RB.stretch;
+  const { free } = (typeof module === 'object' && module.exports) ? require('./pixels.js') : root.RB.pixels;
 
   function createScreen(canvas) {
     const buf = document.createElement('canvas');
@@ -3050,7 +3073,10 @@
       return { img: ctx.getImageData(0, 0, w, h), dpr, cssW: at.w, cssH: at.h, t };
     }
 
-    return Object.freeze({ grab });
+    /** For whoever has read a frame and lets go of it: its memory is given back now, and nothing can be read from it any more. */
+    const release = (f) => free(f.img.data);
+
+    return Object.freeze({ grab, release });
   }
 
   /** A css rectangle of a grabbed frame as a data URL: JPEG to look at, PNG (`exact`) when every pixel matters. */
@@ -8726,6 +8752,7 @@
    *   (mobiledesk.js), null = no errands: {isHeavy(f): over half of what we can carry, deposit(): see mobiletrip.js, stashDesk({begin,
    *   end, walk}): the panel's jobs at the Kafra, ticks(): another value whenever the user chose something, arrows: {buy, putOn} for
    *   arrowrun.js, potions: {buy} for potionrun.js}.
+   *   screen: {grab(), release(f)?: gives the memory of a frame back, see pixels.js}
    *   The rest (read, readChat, readCount, locate, loadMap, nameMap, seeChat, seeTalk, clock) is replaced by the tests only.
    */
   function createMobileHunter({
@@ -8840,15 +8867,24 @@
       say(`กล้องหันอยู่ ${deg}° เดินตามมุมนั้น`);
     }
 
+    /** Done with this picture of ours. Those that an errand takes are its own business: it may read them again later. */
+    const dropPicture = (f) => { if (screen.release) screen.release(f); };
+
+    /** What `reader` makes of a picture of now. */
+    function glance(reader) {
+      const f = screen.grab();
+      try { return reader(f); } finally { dropPicture(f); }
+    }
+
     /** The scene slid under our own walk: that is no answer to a press. But what died meanwhile is still a kill. */
     const slid = () => { before = before && { ...before, look: null }; };
 
     async function standStill() {
       const from = clock();
-      let last = read.sceneLook(screen.grab()), sliding = true;
+      let last = glance(read.sceneLook), sliding = true;
       while (sliding && running && clock() - from < COAST_MAX_MS) {
         await input.sleep(COAST_STEP_MS);
-        const look = read.sceneLook(screen.grab());
+        const look = glance(read.sceneLook);
         sliding = read.sceneChange(last, look).walked;
         last = look;
       }
@@ -9032,6 +9068,11 @@
       if (!running || run !== mine) return; // stopped meanwhile
       const now = clock();
       const f = screen.grab();
+      try { await answer(f, { way, mine, now }); } finally { dropPicture(f); }
+    }
+
+    /** What follows from the look `f`, taken at `now` in the run `mine`. */
+    async function answer(f, { way, mine, now }) {
       if (oddSize(f, now) || (await spokenTo(f, mine))) return;
       let seen = { ...lookAt(f, now), errand: Boolean(way), stay: Boolean(way && way.trip.stay) };
       if (stashing && !way) seen = { ...seen, toShop: stashing.due({ heavy, cfg: goesNow(), canWalk: Boolean(route) }) && seen.canWalk };
@@ -9046,7 +9087,7 @@
       let next = B.step(mem, seen, rules, now);
       if (DOUBTFUL.includes(next.action.type)) { // one bad picture proves nothing
         await input.sleep(RECHECK_MS);
-        seen = { ...seen, ...read.readBars(screen.grab()), twice: true };
+        seen = { ...seen, ...glance(read.readBars), twice: true };
         next = B.step(mem, seen, rules, now);
       }
       mem = next.mem;
