@@ -4,7 +4,7 @@
 // @homepageURL  https://phuthanet-dev.github.io/rolc-bot-install
 // @updateURL    https://phuthanet-dev.github.io/rolc-bot-install/rolc-bot.user.js
 // @downloadURL  https://phuthanet-dev.github.io/rolc-bot-install/rolc-bot.user.js
-// @version      0.1.4
+// @version      0.1.5
 // @description  Screen-reading farm bot for ROL Classic: plays the /mobile/ page with the game's own buttons, walks, drinks potions, empties its bag into the storage and buys
 // @match        https://play-rolc.maxion.gg/*
 // @run-at       document-idle
@@ -6744,11 +6744,89 @@
   else (root.RB = root.RB || {}).stash = api;
 })(typeof RB_ROOT !== 'undefined' ? RB_ROOT : globalThis);
 
+// ---- refusals.js ----
+// What the Kafra storage would not take the last time it was tried: gear for beginners, event things. The game says nothing about it, so
+// each one costs a long wait; remembered, it is still tried at every visit, but shortly. A stack is known by its name, a thing that has
+// shown none by its picture. What goes in after all is forgotten. A full storage takes nothing either, so with each goes whether there
+// was room for it. Kept in localStorage; a damaged entry is dropped, not guessed.
+(function (root) {
+  'use strict';
+
+  const need = (name) => (typeof module === 'object' && module.exports ? require(`./${name}.js`) : root.RB[name]);
+
+  const KEY = 'rolcbot.refused.v1';
+  const MAX_ITEMS = 40;          // up to about 15 kB each: the game shares this storage
+  const INK_ROWS = 26;           // of a name, as mobilestorage.js reads it
+
+  /**
+   * @typedef {{name:object, pic:'', sure:boolean}|{icon:string, pic:string, sure:boolean}} Refusal  name, icon: as mobilestorage.js reads
+   *   them; pic: for the panel, of what has no name (stash.js has the others'); sure: there was room for it, so the game never takes it
+   * @typedef {{name?:object, icon:string, pic?:string, sure?:boolean}} Tried  a thing of a visit, as mobiledeposit.js tells of it
+   */
+
+  const pack = (i) => ({ ...(i.name ? { dpr: i.name.dpr, w: i.name.w, ink: need('savedlist').packInk(i.name.ink) } : { icon: i.icon, pic: i.pic }), sure: i.sure });
+
+  /** @returns {Refusal|null} null when the stored entry is not one we wrote */
+  function unpack(o) {
+    const { unpackInk, pictureOf } = need('savedlist');
+    if (!o) return null;
+    const sure = o.sure === true;
+    if (need('mobilestorage').isIcon(o.icon)) return Object.freeze({ icon: o.icon, pic: pictureOf(o.pic), sure });
+    if (!(o.dpr > 0) || !Number.isInteger(o.w) || o.w < 1) return null;
+    const ink = unpackInk(o.ink, INK_ROWS);
+    return ink && ink[0].length >= o.w ? Object.freeze({ name: Object.freeze({ dpr: o.dpr, w: o.w, ink }), pic: '', sure }) : null;
+  }
+
+  const sameIcon = (a, b) => need('mobilestorage').sameIcon(a, b);
+  /**
+   * Did this not go in before? One without a name is told by its picture, and something else may look so, too.
+   * @param {Refusal[]} items @param {{name?:object, icon?:string}} thing @returns {Refusal|null}
+   */
+  const find = (items, { name, icon }) => (name ? need('savedlist').find(items.filter((i) => i.name), name) : items.find((i) => !i.name && sameIcon(i.icon, icon))) || null;
+
+  /**
+   * What is to be remembered after a visit.
+   * @param {Refusal[]} items @param {Tried[]} put what went in @param {Tried[]} refused what did not; it counts where both look alike
+   * @param {boolean} [whole] was all of the bag gone through? Else what went in may only look like one that was not come to
+   * @returns {Refusal[]} the same list when there is nothing new
+   */
+  function after(items, put, refused, whole = true) {
+    const wentIn = (i) => put.some((p) => (i.name ? p.name && find([i], p) : whole && sameIcon(i.icon, p.icon)));
+    const again = (i) => refused.filter((r) => find([i], r));
+    const kept = items.filter((i) => again(i).length || !wentIn(i)).map((i) => (!i.sure && again(i).some((r) => r.sure) ? Object.freeze({ ...i, sure: true }) : i));
+    const entry = (r) => Object.freeze({ ...(r.name ? { name: r.name, pic: '' } : { icon: r.icon, pic: r.pic || '' }), sure: r.sure === true });
+    const next = refused.reduce((list, r) => (find(list, r) ? list : [...list, entry(r)]), kept);
+    return next.length === items.length && next.every((i, n) => i === items[n]) ? items : next.slice(-MAX_ITEMS);
+  }
+
+  /** The list of this page: read once, saved at every change. @returns {{items:()=>Refusal[], went:(put:Tried[], refused:Tried[], whole?:boolean)=>void}} */
+  function createStore(storage, onError) {
+    const S = need('savedlist');
+    let items = null;
+    const all = () => { items = items || S.loadList({ key: KEY, unpack, max: MAX_ITEMS }, storage, onError); return items; };
+    return Object.freeze({
+      items: all,
+      /** What came of a visit. */
+      went(put, refused, whole = true) {
+        const next = after(all(), put, refused, whole);
+        if (next === items) return;
+        items = next;
+        S.saveList({ key: KEY, pack }, storage, items, onError);
+      },
+    });
+  }
+
+  const api = Object.freeze({ KEY, MAX_ITEMS, find, after, createStore });
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else (root.RB = root.RB || {}).refusals = api;
+})(typeof RB_ROOT !== 'undefined' ? RB_ROOT : globalThis);
+
 // ---- mobiledeposit.js ----
 // Empties the bag into the Kafra storage, on the game's /mobile/ page: goes through it thing by thing, taps each, reads the name in the
 // game's question, and says yes unless that name is to stay (sorter.js: potions, arrows, tickets, what the user said). A stack goes in
 // whole. A single piece goes in at the tap, without a question: one is left alone only when it looks like something that stays.
-// What it has not met before is remembered. Anything unexpected closes the windows and stops.
+// What it has not met before is remembered. What the game did not take at an earlier visit (refusals.js) is tried once more, shortly: a
+// thing that may go in can look like it. Anything unexpected closes the windows and stops.
 (function (root) {
   'use strict';
 
@@ -6761,7 +6839,8 @@
   const DRAGS = 3;
   const NAME_LOOKS = 5;                // the question fades in: its name counts when two looks in a row show the same
   const MAX_ASKED = 160;               // things tapped in one visit, about 2 s each: a bag holds 100 kinds, some are asked about twice
-  const REFUSALS = 8;                  // things in a row that the storage does not take: it is full, and each costs some ten seconds
+  const REFUSALS = 8;                  // things in a row that the storage does not take, but for those it never did: it is full
+  const QUICK_MS = 1500;               // a server that answered within this is not waited for long by what it did not take before
   const BOX = Object.freeze({ x: 126, y: 0, w: 1040, h: 536 }); // css px: the storage
   const CELL = 56;                     // css px: a thing's picture for the panel
 
@@ -6778,14 +6857,17 @@
     stopped: 'กดหยุด',
   });
   const why = (k) => WHY[k] || k;
-  const SINGLE = Object.freeze({ single: true });
 
   /** What there is to tell beside how many things went in. @param {object} r what visit() gave */
-  const notes = (r) => [
-    r.refused.length ? `ฝากไม่ได้ ${r.refused.length} อย่าง (คลังเต็ม หรือเกมห้ามย้าย)` : '', r.found.length ? `เจอของใหม่ ${r.found.length} อย่าง ดูในแผง` : '',
-    r.unread ? `อ่านชื่อไม่ได้ ${r.unread} อย่าง` : '', r.cut ? 'ดูของในกระเป๋าได้ไม่ครบ' : '', r.paid ? 'ตั๋ว Kafra หมดแล้ว รอบนี้เสียค่าเปิดคลังเป็น Zeny' : '',
-    r.stuck ? 'หน้าต่างของ Kafra ยังเปิดค้างอยู่ ปิดเองก่อน' : '',
-  ].filter(Boolean);
+  function notes(r) {
+    const again = r.refused.filter((i) => i.again && i.sure).length, fresh = r.refused.length - again; // again: nothing new, so no alarm (panelstate.js)
+    return [
+      fresh ? `ฝากไม่ได้ ${fresh} อย่าง (คลังเต็ม หรือเกมห้ามย้าย)` : '', again ? `เกมไม่รับเหมือนรอบก่อน ${again} อย่าง` : '',
+      r.found.length ? `เจอของใหม่ ${r.found.length} อย่าง ดูในแผง` : '',
+      r.unread ? `อ่านชื่อไม่ได้ ${r.unread} อย่าง` : '', r.cut ? 'ดูของในกระเป๋าได้ไม่ครบ' : '', r.paid ? 'ตั๋ว Kafra หมดแล้ว รอบนี้เสียค่าเปิดคลังเป็น Zeny' : '',
+      r.stuck ? 'หน้าต่างของ Kafra ยังเปิดค้างอยู่ ปิดเองก่อน' : '',
+    ].filter(Boolean);
+  }
 
   /** One sentence or two for the panel about a visit. @param {{put?:boolean}} [asked] what it was asked for */
   function tell(r, { put = true } = {}) {
@@ -6800,7 +6882,7 @@
    *   where:()=>({x:number, y:number}|null), camera:()=>(number|null), npc:()=>({x:number, y:number})}} env  as mobiledealer.js wants it; npc: the Kafra's cell
    */
   function createMobileDeposit({ picture, ...env }) {
-    const K = need('mobilestorage'), T = need('stash'), { WAIT } = need('until'), P = K.POINTS;
+    const K = need('mobilestorage'), T = need('stash'), R = need('refusals'), { WAIT } = need('until'), P = K.POINTS;
     const { screen, input, alive } = env, dealer = need('mobiledealer').createMobileDealer(env), { up, tap, lost, shut, comes, until } = dealer;
     let s = null; // this visit: what came of it so far
     const note = (more) => { s = Object.freeze({ ...s, ...more }); };
@@ -6839,8 +6921,17 @@
     }
 
     const refused = (item) => s.refused.some((i) => i.id === item.id);
-    const refuse = (item) => note({ refused: [...s.refused, item], row: s.row + 1 });
-    const gone = (item, n) => { note({ done: [...s.done, Object.freeze({ ...item, n })], row: 0 }); return { went: true }; };
+    /** It did not go in. @param {object|null} old  what refusals.js knows of it @param {boolean} [mute] a full storage would still have asked */
+    function refuse(item, old, mute = false) {
+      const it = Object.freeze({ ...item, again: Boolean(old), sure: mute || Boolean(old && old.sure) });
+      note({ refused: [...s.refused, it], row: old || mute ? s.row : s.row + 1 });
+    }
+    /** It went in. A single piece takes a place of its own: so there was room for what was refused before it. */
+    function gone(item, n) {
+      const refused = item.single ? s.refused.map((i) => Object.freeze({ ...i, sure: true })) : s.refused;
+      note({ done: [...s.done, Object.freeze({ ...item, n })], refused, row: 0 });
+      return { went: true };
+    }
 
     /** Is this one to be tapped? @param {{must:string[], left:object[]}} mem  must: pictures of which every one is; left: the things gone by */
     function wants(cell, { must, left }) {
@@ -6851,14 +6942,24 @@
       return left.filter((c) => K.sameIcon(c.icon, cell.icon)).length >= alike.length; // more of them than things known to look so
     }
 
+    /** The picture of a thing in the bag, for the panel. */
+    const photo = (cell, view) => picture(view.f, { x: cell.x - CELL / 2, y: cell.y - CELL / 2, w: CELL, h: CELL });
     const changed = (before) => { const f = screen.grab(); return K.windowIn(f) === 'storage' && !K.sameKinds(before, K.kindsOf(f)); };
 
-    /** Tap a thing until the game asks about it. @returns {Promise<string|null>} what was wrong; 'silent' = nothing at all happened */
-    async function question(cell, before) {
-      for (let i = 0; i < CELL_TAPS; i++) {
+    /** Wait for the server; not long when this is about something it did not take before (`old`) and it was quick with the last answer. */
+    async function answered(so, old) {
+      let looks = 0;
+      const yes = await until(() => { looks++; return so(); }, old && s.quick ? WAIT.game : WAIT.server);
+      if (yes) note({ quick: (looks - 1) * need('until').LOOK_MS <= QUICK_MS });
+      return yes;
+    }
+
+    /** Tap a thing until the game asks about it. @param {object|null} old  it did not go in before: once is enough @returns {Promise<string|null>} what was wrong; 'silent' = nothing at all happened */
+    async function question(cell, before, old) {
+      for (let i = 0; i < (old ? 1 : CELL_TAPS); i++) {
         if (!alive()) return 'stopped';
         await tap(cell);
-        await until(() => up() !== 'storage' || changed(before), WAIT.server); // also after Stop: the question would stay open
+        if (!(await answered(() => up() !== 'storage' || changed(before), old)) && old) break; // also after Stop: the question would stay open
         if (await comes((now) => now === 'prompt' || changed(before), WAIT.game)) return changed(before) ? 'unasked' : null;
         if (up() !== 'storage') return 'unexpected';
       }
@@ -6887,16 +6988,16 @@
     async function deposit(item, n, before) {
       if (!alive()) return { why: 'stopped' };
       if (up() !== 'prompt') return { why: 'unexpected' };
+      const old = R.find(s.barred, item);
       await tap(P.confirm);
-      if (await until(() => changed(before), WAIT.server)) return gone(item, n);
-      refuse(item);
+      if (await answered(() => changed(before), old)) return gone(item, n);
+      refuse(item, old);
       return cancel();
     }
 
     /** Remember a thing nobody has told the bot about. @returns {object} it, as if it had been known */
     function learn(cell, view, asked) {
-      const around = { x: cell.x - CELL / 2, y: cell.y - CELL / 2, w: CELL, h: CELL };
-      const found = Object.freeze({ name: asked.name, icon: cell.icon, pic: picture(view.f, around), thumb: picture(asked.f, asked.box) });
+      const found = Object.freeze({ name: asked.name, icon: cell.icon, pic: photo(cell, view), thumb: picture(asked.f, asked.box) });
       const item = Object.freeze({ ...found, id: `found${s.found.length}`, pick: null });
       note({ found: [...s.found, found], known: [...s.known, item] });
       return item;
@@ -6904,10 +7005,13 @@
 
     /** Ask for the name of a thing, and deposit it when that is wanted. @returns {Promise<{why?:string, went?:boolean, known?:boolean}>} */
     async function ask(cell, view) {
-      const before = K.kindsOf(view.f), none = await question(cell, before);
+      const before = K.kindsOf(view.f), old = R.find(s.barred, { icon: cell.icon }), none = await question(cell, before, old);
       note({ asked: s.asked + 1 });
-      if (!cell.stack && none === 'unasked') return gone(SINGLE, 1);
-      if (none === 'silent') { if (cell.stack) note({ unread: s.unread + 1 }); else refuse(SINGLE); return {}; }
+      if (!cell.stack && none === 'unasked') return gone({ single: true, icon: cell.icon }, 1);
+      if (none === 'silent') {
+        if (s.put) refuse({ single: !cell.stack, icon: cell.icon, pic: photo(cell, view) }, old, cell.stack); else note({ unread: s.unread + 1 });
+        return {};
+      }
       if (none) return { why: none };
       // The name says which thing it is; among those that look like this one first, for a name is told apart by its picture too.
       const asked = await named();
@@ -6963,18 +7067,21 @@
 
     /**
      * Open the storage once, go through the bag, and close everything again.
-     * @param {{items:object[], put?:boolean, gear?:boolean, goes?:(item:object)=>boolean}} opts  items: stash.js's; put: false = ask for the
+     * @param {{items:object[], barred?:object[], put?:boolean, gear?:boolean, goes?:(item:object)=>boolean}} opts  items: stash.js's; barred:
+     *   refusals.js's, what the game did not take before; put: false = ask for the
      *   name of every stack, deposit nothing; gear: also what lies in the Equipment tab; goes: is this one, known or just met, to go in? Asked
      *   again right before it does: the panel can be used meanwhile
      * @returns {Promise<{ok:boolean, why?:string, put:object[], refused:object[], found:object[], singles:number, unread:number, paid:boolean, cut:boolean, stuck:boolean, shot?:string}>}
-     *   put, refused: of items, or of what was met, {single:true} = a single piece, of which no name was shown; put has n: how many, null = not
+     *   put, refused: of items, or of what was met, {single, icon} = of which no name was shown; refused has again: it was barred,
+     *   sure: there was room for it, and pic where there is no name; put has n: how many, null = not
      *   read; found: what is not among items, for stash.js's learn(); singles: single pieces not tapped, for only the names were asked for;
      *   paid: there was no ticket left; cut: not all of the bag was seen; shot: a picture of what was on the screen when it went wrong
      */
-    async function visit({ items, put = true, gear = false, goes = (i) => i.pick !== 'leave' }) {
+    async function visit({ items, barred = [], put = true, gear = false, goes = (i) => i.pick !== 'leave' }) {
       const tabs = put && gear ? [...TABS, GEAR] : TABS; // nothing there has a name to be asked for
-      s = Object.freeze({ known: items, put, goes, tabs, done: [], refused: [], row: 0, found: [], singles: 0, unread: 0, asked: 0, paid: false, cut: false });
-      const wrong = await through(), shot = wrong && wrong !== 'stopped' ? { shot: picture(screen.grab(), BOX, true) } : {};
+      s = Object.freeze({ known: items, barred, put, goes, tabs, done: [], refused: [], row: 0, found: [], singles: 0, unread: 0, asked: 0, paid: false, cut: false, quick: false });
+      const failed = await through(), doubtful = s.done.length ? 0 : s.refused.filter((i) => !i.sure).length; // nothing at all went in
+      const wrong = failed || (doubtful >= REFUSALS ? 'full' : null), shot = wrong && wrong !== 'stopped' ? { shot: picture(screen.grab(), BOX, true) } : {};
       const stuck = !(await shut());
       return { ok: !wrong, ...(wrong ? { why: wrong } : {}), put: s.done, refused: s.refused, found: s.found, singles: s.singles, unread: s.unread, paid: s.paid, cut: s.cut, stuck, ...shot };
     }
@@ -8279,17 +8386,16 @@
   const UNSURE = 'น่าจะใช่ แต่มีตัวอักษรที่บอทไม่เคยเห็น';
 
   /**
-   * @param {{storage:object, say:(msg:string)=>void, settings:()=>object, stash:object}} env  settings: the user's, as they are now
-   *   (config.js); stash: stash.js's store
+   * @param {{storage:object, say:(msg:string)=>void, settings:()=>object, stash:object, refusals:object}} env  settings: the user's, as they
+   *   are now (config.js); stash, refusals: the stores of stash.js and refusals.js
    */
-  function createSorter({ storage, say, settings, stash }) {
+  function createSorter({ storage, say, settings, stash, refusals }) {
     const { sortOf } = need('sorting'), B = need('itembook'), { createReader, keyOf } = need('readname');
     const book = need('sortbook').createBook(storage, (err) => say(`จำการแยกของไม่ได้ (${err.message})`));
     const reader = createReader({ book: B, learned: book.learned });
 
     let changes = 0;             // of the user's
     let pics = new Map();        // key -> {pic, thumb}, as long as the page is open
-    let turned = new Set();      // ids of what the storage would not take the last time
 
     /** Which thing a reading is about. @returns {string|null} */
     const keyFor = (r) => { const known = r.item || r.gear; return known ? `i${known.id}` : r.state === 'known' ? `t:${keyOf(r.text)}` : null; };
@@ -8334,8 +8440,8 @@
       return pick === 'keep';
     }
 
-    // The panel's list.
-    function rowOf({ key, text }) {
+    // The panel's list. `turned`: the ids of what the storage would not take
+    function rowOf({ key, text }, turned) {
       const said = rule(key, text), own = book.pick(key), shown = pics.get(key) || {};
       return Object.freeze({
         id: key, text, pic: shown.pic || '', thumb: shown.thumb || '', state: 'known', choice: own || said.group, own: Boolean(own), why: said.why,
@@ -8344,7 +8450,7 @@
       });
     }
     /** A thing whose name is not clear: with what it may be, when there is something. */
-    function unclear(item) {
+    function unclear(item, turned) {
       const r = readThing(item), key = keyFor(r), id = `stash:${item.id}`;
       return Object.freeze({
         id, text: key ? r.text : null, pic: item.pic, thumb: item.thumb, state: key ? 'guess' : 'unread', choice: keeps(item) ? 'keep' : 'leave', own: Boolean(item.pick),
@@ -8355,7 +8461,16 @@
     /** Everything the bot has met. */
     function rows() {
       meetThings();
-      return [...book.seen().map(rowOf), ...stash.items().filter((i) => !clear(readThing(i))).map(unclear)];
+      const turned = turnedAway();
+      return [...book.seen().map((i) => rowOf(i, turned)), ...stash.items().filter((i) => !clear(readThing(i))).map((i) => unclear(i, turned))];
+    }
+
+    /** The rows' ids of what the storage would not take, of all that has a name. */
+    function turnedAway() {
+      return new Set(refusals.items().filter((i) => i.name).map((i) => {
+        const r = readThing(i), met = clear(r) ? null : need('stash').find(stash.items(), i.name);
+        return met ? `stash:${met.id}` : keyFor(r);
+      }));
     }
 
     const thingAt = (id) => { const [where, n] = id.split(':'); return where === 'stash' ? stash.items().find((i) => i.id === n) || null : null; };
@@ -8380,9 +8495,8 @@
       return false;
     }
 
-    /** What a visit brought into the storage. @param {{name?:object, n:number|null}[]} items  n: how many; null = not read, and not counted, nor is one whose name is not quite clear: rather keep too much @param {object[]} [refused] what it would not take. Single pieces have no name */
-    function went(items, refused = []) {
-      turned = new Set(refused.filter((i) => i.name).map((i) => { const r = readThing(i); return clear(r) ? keyFor(r) : `stash:${i.id}`; }));
+    /** What a visit brought into the storage. @param {{name?:object, n:number|null}[]} items  n: how many; null = not read, and not counted, nor is one whose name is not quite clear: rather keep too much */
+    function went(items) {
       for (const item of items.filter((i) => i.name && i.n > 0)) {
         const r = readThing(item);
         if (sure(r)) book.setStored(keyFor(r), book.stored(keyFor(r)) + item.n);
@@ -8391,6 +8505,8 @@
 
     return Object.freeze({
       rows, choose, confirm, keeps, went,
+      /** The pictures of what the storage would not take and has shown no name. @returns {string[]} */
+      nameless: () => refusals.items().filter((i) => !i.name).map((i) => i.pic),
       /** The user says how many of it there are in the storage. */
       setStored(id, n) { changes++; book.setStored(id, n); },
       /** Another value whenever the user changed what becomes of things. */
@@ -8428,12 +8544,13 @@
       const buyer = need('mobilebuy').createMobileBuy(env), bag = need('mobilebag').createMobileBag(env);
       const depositor = need('mobiledeposit').createMobileDeposit({ ...env, picture });
       const store = need('stash').createStore(storage, (err) => say(`จำรายการของในกระเป๋าไม่ได้ (${err.message})`));
-      const sorter = need('sorter').createSorter({ storage, say, settings, stash: store });
+      const refusals = need('refusals').createStore(storage, (err) => say(`จำของที่ Kafra ไม่รับไม่ได้ (${err.message})`));
+      const sorter = need('sorter').createSorter({ storage, say, settings, stash: store, refusals });
 
       /** One visit at the Kafra, wherever it was asked for: what it finds is remembered, and without tickets the bot goes there no more by itself. */
       async function visitKafra({ put = true } = {}) {
-        const r = await depositor.visit({ items: store.items(), put, gear: settings().depositGear !== false, goes: sorter.keeps });
-        if (put) sorter.went(r.put, r.refused);
+        const r = await depositor.visit({ items: store.items(), barred: refusals.items(), put, gear: settings().depositGear !== false, goes: sorter.keeps });
+        if (put) { sorter.went(r.put); refusals.went(r.put, r.refused, r.ok && !r.cut); }
         store.learn(r.found);
         if (r.paid) setConfig({ depositWhenHeavy: false });
         return r;
@@ -9772,6 +9889,18 @@
     return node;
   }
 
+  /** What the game never took and has shown no name of, in pictures. @returns {{node:HTMLElement, read:(pics:string[])=>void}} */
+  function turnedAway() {
+    const { el, COLOUR: C } = parts(), node = el('div', 'display:none');
+    const read = (pics) => {
+      node.style.display = pics.length ? 'block' : 'none';
+      const images = el('div', 'display:flex;flex-wrap:wrap;gap:4px;margin:3px 0');
+      images.append(...pics.filter(Boolean).map((src) => Object.assign(el('img', 'width:26px;height:26px;object-fit:contain'), { src, alt: 'ของที่เกมไม่รับ' })));
+      node.replaceChildren(el('div', 'font-weight:bold', `ครั้งล่าสุดเกมไม่รับ ${pics.length} ชิ้น (คลังเต็ม หรือเป็นของที่ห้ามย้าย)`), images, el('div', `color:${C.dim};font-size:12px`, 'บอทจำไว้แล้ว รอบต่อไปลองแค่ครั้งเดียวสั้นๆ'));
+    };
+    return Object.freeze({ node, read });
+  }
+
   /** The settings below the list. @returns {{node:HTMLElement, read:()=>void}} */
   function options(hunter, loadConfig, onChange) {
     const P = parts(), { el } = P, node = el('div'), done = el('div', 'display:flex;flex-wrap:wrap;gap:0 12px;align-items:center');
@@ -9813,6 +9942,7 @@
       more.say(shown ? 'ซ่อน' : 'แสดง');
       known.style.display = shown && rest.length ? 'block' : 'none';
       known.replaceChildren(...(shown ? rest.map((r) => thingRow(r, on)) : []));
+      away.read(sorter.nameless());
     }
 
     /** The list anew: what has been answered goes to the known ones. */
@@ -9822,9 +9952,9 @@
       render();
     }
 
-    const set = options(hunter, loadConfig, read);
+    const set = options(hunter, loadConfig, read), away = turnedAway();
     more.btn.addEventListener('click', () => { shown = !shown; render(); });
-    node.append(top, waiting, mid, known, set.node);
+    node.append(top, waiting, mid, known, away.node, set.node);
     return Object.freeze({ node, read });
   }
 
