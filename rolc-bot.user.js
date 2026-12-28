@@ -4,7 +4,7 @@
 // @homepageURL  https://phuthanet-dev.github.io/rolc-bot-install
 // @updateURL    https://phuthanet-dev.github.io/rolc-bot-install/rolc-bot.user.js
 // @downloadURL  https://phuthanet-dev.github.io/rolc-bot-install/rolc-bot.user.js
-// @version      0.1.7
+// @version      0.1.8
 // @description  Screen-reading farm bot for ROL Classic: plays the /mobile/ page with the game's own buttons, walks, drinks potions, empties its bag into the storage and buys
 // @match        https://play-rolc.maxion.gg/*
 // @run-at       document-idle
@@ -1606,6 +1606,7 @@
 
   const STAYING = 'เฝ้ากินยาให้ กดหยุดเมื่อพร้อม'; // said while a trip looks after us where it ended
   const STAY_DRINK_MS = 400; // ... and potions there may follow each other this fast: one Poison Spore hits harder than a potion every 1.2 s heals
+  const BRIM_PCT = 90;       // nearly full: what is drunk above that is mostly spilt
   const GRIDS_KEPT = 4; // unpacked maps kept: a trip looks at one or two at a time, and there are 139
 
   /** The maps as navroute.js wants them; grids are unpacked when asked for. */
@@ -1626,9 +1627,10 @@
    * @param {{maps:object, mobs:object[], say:Function, place:()=>{map:string|null, cell:{x,y}|null}, begin:()=>string|null, end:()=>void,
    *   makeTrip:(o:{nav:object, onStep:Function})=>{run:(to:string)=>Promise<object>, stay?:()=>Promise<string>}}} env
    *   stay: drinks where the trip ended, among monsters, until Stop; gives what ended it, as why() knows it
+   *   hunts(to): is the hunt to begin there, instead? hunt(): begins it, and gives the bot back when it is over
    *   pace: cells the walking makes per second, for the minutes told; place: where we are, as far as one look tells; begin: claims the bot for a trip, or says why it cannot; end gives it back
    */
-  function createNavDesk({ maps, mobs, say, place, begin, end, makeTrip, pace }) {
+  function createNavDesk({ maps, mobs, say, place, begin, end, makeTrip, pace, hunts = () => false, hunt = end }) {
     const { why } = need('navtrip'), R = need('navroute');
     const nav = navOf(maps, mobs);
     let working = false; // from the first step until the trip has let go of the bot, also after Stop
@@ -1682,19 +1684,20 @@
       return `เฝ้ากินยาที่ ${maps[to].name} ไม่ได้: ${why(end)} หยุดบอท`;
     }
 
-    /** Walk there, and stay until Stop where there are monsters. @returns {Promise<{ok:boolean, text:string}>} once it is over: did it get there, in words that have been said */
+    /** Walk there, and hunt or stay until Stop where there are monsters. @returns {Promise<{ok:boolean, text:string}>} once it is over: did it get there, in words that have been said */
     async function go(to) {
       const refused = claim(to);
       if (refused) { say(refused); return { ok: false, text: refused }; }
       working = true;
-      let ok = false, text = '', last = '';
+      let ok = false, text = '', last = '', hunting = false;
       try {
         state = Object.freeze({ done: 0, total: 0, map: null, to, name: maps[to].name, arrived: false });
         say(`เริ่มเดินทางไป ${maps[to].name}`);
         const trip = makeTrip({ nav, onStep }), r = await trip.run(to);
         ok = r.ok;
         text = tell(to, r);
-        last = ok ? await lookAfter(to, trip, text) : text;
+        hunting = ok && hunts(to);
+        last = ok && !hunting ? await lookAfter(to, trip, text) : text;
       } catch (err) {
         console.error('[rolc-bot]', err);
         last = ok ? `เฝ้ากินยาที่ ${maps[to].name} ไม่ได้: ${err.message} หยุดบอท` : `เดินทางไป ${maps[to].name} ไม่สำเร็จ: ${err.message} หยุดบอท`;
@@ -1703,8 +1706,9 @@
       } finally {
         working = false;
         if (!ok) state = null;
-        end();
+        if (!hunting) end();
         say(last);
+        if (hunting) hunt(); // it says itself how it goes
       }
       return { ok, text };
     }
@@ -1715,7 +1719,13 @@
   /** The settings for drinking where a trip ended. */
   const stayCfg = (cfg) => ({ ...cfg, potionCooldownMs: Math.min(cfg.potionCooldownMs, STAY_DRINK_MS) });
 
-  const api = Object.freeze({ createNavDesk, navOf, stayCfg, STAYING });
+  /**
+   * The settings for going among monsters nearly full; as they are when the user has no potion set. The potions follow each other no
+   * faster than before: hit again and again, it would drink at every look and never take another step.
+   */
+  const brimCfg = (cfg) => (cfg.buttonHpSlot && cfg.hpPotionPct ? { ...cfg, hpPotionPct: Math.max(cfg.hpPotionPct, BRIM_PCT) } : cfg);
+
+  const api = Object.freeze({ createNavDesk, navOf, stayCfg, brimCfg, STAYING });
   if (typeof module === 'object' && module.exports) module.exports = api;
   else (root.RB = root.RB || {}).navdesk = api;
 })(typeof RB_ROOT !== 'undefined' ? RB_ROOT : globalThis);
@@ -5458,11 +5468,11 @@
 
   /**
    * The panel's "walk to" for button mode.
-   * @param {{maps:object, mobs:object[], say:Function, place:Function, lent:{begin:Function, end:Function, walk:Function, stay:Function}}} env
-   *   place: as navdesk.js wants it; lent: the bot, by mobilehunter.js. walk({nav, onStep, to}): walks there and gives how it ended; stay(): as navdesk.js wants it
+   * @param {{maps:object, mobs:object[], say:Function, place:Function, lent:{begin:Function, end:Function, walk:Function, stay:Function, hunts:Function, hunt:Function}}} env
+   *   place: as navdesk.js wants it; lent: the bot, by mobilehunter.js. walk({nav, onStep, to}): walks there and gives how it ended; the others: as navdesk.js wants them
    */
   const createMobileNavDesk = ({ lent, ...env }) => need('navdesk').createNavDesk({
-    ...env, pace: PACE, begin: lent.begin, end: lent.end, makeTrip: ({ nav, onStep }) => ({ run: (to) => lent.walk({ nav, onStep, to }), stay: lent.stay }),
+    ...env, pace: PACE, begin: lent.begin, end: lent.end, hunts: lent.hunts, hunt: lent.hunt, makeTrip: ({ nav, onStep }) => ({ run: (to) => lent.walk({ nav, onStep, to }), stay: lent.stay }),
   });
 
   const api = Object.freeze({ createMobileNav, createMobileNavDesk, PACE });
@@ -5710,6 +5720,7 @@
   const ARRIVAL = 12;          // ... and from it on a map that the minimap does not name
   const ACROSS = 40;           // ... and from it where the map begins: the game came in by another warp than we planned
   const READ_MS = 1500;        // for our place to be read before the first command: the spot to ask for depends on it
+  const FILL_MS = 8000;        // the longest wait for the potions in front of the last warp: what hits us there may hit harder than they heal
   const BRAKES = 3, BRAKE_MS = 100, COAST_MS = 1500, LOOK_MS = 400; // pushes to stop it, how long, and until what follows is over
   const LOADING_MS = 40000;    // no push does anything while a map loads (seen: 25 s)
   const SIDEWAYS = Object.freeze({ dx: 1, dy: 0 });
@@ -5774,11 +5785,12 @@
   /**
    * @param {object} env  nav, to, enter, push, say, onStep, clock: as in mobilenav.js
    *   ask(line): gives the game that chat command; false = it was not sent
+   *   thirsty(seen): is it worth waiting for a potion before the stick goes through a warp?
    *   byStick(env): the trip that walks when the game does not
    *   spot: a cell of `to` to walk to; without one any place on that map will do. The stick knows no spot: it ends where the map begins
    *   title: what the errand is called in all that is said
    */
-  function createMobileNavi({ nav, to, spot = null, title = `เดินทางไป ${nav.maps[to].name}`, enter, push, ask, say, onStep = () => {}, clock = Date.now, byStick = need('mobilenav').createMobileNav }) {
+  function createMobileNavi({ nav, to, spot = null, title = `เดินทางไป ${nav.maps[to].name}`, enter, push, ask, say, onStep = () => {}, thirsty = () => false, clock = Date.now, byStick = need('mobilenav').createMobileNav }) {
     const R = need('navroute'), began = clock(), stillness = createStillness(clock);
     let on = null, other = null; // the map we are on; another one the last look named
     let goal = spot;             // the cell asked for; without a spot, where the last warp of our own plan comes out: there is ground there
@@ -5789,6 +5801,7 @@
     let guessed = false;         // the minimap names no map, and the place is read as if it were the one asked for
     let stick = null;            // walks all the rest
     let hop = null, hops = 0;    // walks through one warp only, then the game goes on; the times on this map
+    let fillAt = null;           // since when it has waited in front of that warp for the potions
     let blind = 0, hopSince = 0, hopLoads = 0; // the pushes without knowing our place in this one, when it began, and `loads` then
 
     const end = (r) => { result = Object.freeze({ ...r, at: Object.freeze({ map: on, cell: last }), warps }); };
@@ -5833,8 +5846,18 @@
     /** The game's own walk ends with any push of the stick. */
     const shove = (p) => { ordered = false; return push(p); };
 
+    /** In front of the warp, and not full: the potions are drunk look by look, not by us. @returns {boolean} no step now */
+    function fills(seen) {
+      fillAt = thirsty(seen) ? fillAt ?? clock() : null;
+      if (fillAt === null || clock() - fillAt >= FILL_MS) return false;
+      trip('กินยาก่อนเข้าวาร์ป');
+      return true;
+    }
+
     /** On the map with the warp that the game does not know: the stick takes it, and ends where the next map begins. */
-    function stepThrough({ loads }) {
+    function stepThrough(seen) {
+      if (fills(seen)) return;
+      const { loads } = seen;
       trip(`/navi ไม่รู้จักวาร์ปไป ${asked.through.to} เดินเข้าเอง`);
       blind = 0; hops++; hopSince = clock(); hopLoads = loads;
       hop = byStick({ nav, to, push: shove, say, clock, enter: (map) => map === on || enter(map) }); // our place on this map stays known
@@ -5892,7 +5915,7 @@
       return clock() - onSince > MAP_MS || (!spot && stillness.still());
     }
 
-    /** One look; `seen` as in mobilenav.js, and walked: the scene has slid since the last look. */
+    /** One look; `seen` as in mobilenav.js, and walked: the scene has slid since the last look; hp: 0-1, null = hidden. */
     async function step(seen) {
       if (stick) { await stick.step(seen); return; }
       if (result) return;
@@ -6326,13 +6349,13 @@
     const CLOSERS = Object.freeze({
       deal: P.dealClose, sell: P.sellClose, merchant: P.merchantClose, qty: P.cancel, confirm: P.confirmCancel,
       buy: P.sellClose, buyqty: P.cancel, buyconfirm: P.confirmCancel, bag: P.bagClose,
-      talk: Q.next, menu: Q.menuClose, ticket: Q.next, storage: Q.back, prompt: Q.cancel,
+      talk: Q.next, menu: Q.menuClose, ticket: Q.next, fee: Q.next, storage: Q.back, prompt: Q.cancel,
     });
-    const LEADS = Object.freeze({ talk: 'menu', ticket: 'storage' }); // the only way out of these leads to another one
+    const LEADS = Object.freeze({ talk: 'menu', ticket: 'storage', fee: 'storage' }); // the only way out of these leads to another one
     // How each list is come by: what to tap in the windows before it, and how often at most.
     const LISTS = Object.freeze({
       buy: { steps: { deal: P.dealBuy }, times: 1, none: 'nobuy' },
-      storage: { steps: { talk: Q.next, menu: Q.useStorage, ticket: Q.next }, times: 2, none: 'nostorage' },
+      storage: { steps: { talk: Q.next, menu: Q.useStorage, ticket: Q.next, fee: Q.next }, times: 2, none: 'nostorage' },
     });
     let asked = {}; // window -> how often it was tapped on the way to the list opened last
 
@@ -6437,7 +6460,7 @@
 
   // css px
   const POINTS = Object.freeze({
-    next: at(739, 345),                                        // her words, and the word that a ticket is used
+    next: at(739, 345),                                        // her words, and the word that a ticket is used, or what it costs
     useStorage: at(640, 262), menuClose: at(778, 66),
     cancel: at(525, 349), confirm: at(754, 349),
     back: at(158, 46),                                         // the arrow that closes the storage
@@ -6450,7 +6473,7 @@
     return looks;
   };
 
-  /** Which of her windows is on top; one dimmed behind another is not. @returns {'prompt'|'ticket'|'talk'|'menu'|'storage'|null} */
+  /** Which of her windows is on top; one dimmed behind another is not. @returns {'prompt'|'ticket'|'fee'|'talk'|'menu'|'storage'|null} fee: no ticket is left, and Next pays 60 Zeny */
   function windowIn({ img }) {
     const found = looksOf().find(([, look]) => need('mobileshop').shows(img, look)); // the question first: the storage behind it is not dimmed much
     return found ? found[0] : null;
@@ -6669,6 +6692,16 @@
         'fdedbddedcdfcd7cccecdbebbebeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
         'f8a8a78e87ee6b7c7999a6797988ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
         'fb6c879988ff889a77ab88837b6adfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
+      ]) }),
+      fee: Object.freeze({ x: 944, y: 312, rows: Object.freeze([ // "60 Zeny." of "Storage access costs 60 Zeny.": the price, so that no other is paid
+        'ffffffffffffffffffff',
+        'fdcfddfeccefffffffff',
+        'e6ab97deb6d9da9cdcef',
+        'c888dacf8d7897c988ff',
+        'e88d88ed69a8c9db7bcf',
+        'fffffffffffffffd8eff',
+        'ffffffffffffffffffff',
+        'ffffffffffffffffffff',
       ]) }),
       talk: Object.freeze({ x: 764, y: 312, rows: Object.freeze([ // "The Kafra Corporation is always working to provide ..."
         'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',
@@ -6962,7 +6995,7 @@
     return [
       fresh ? `ฝากไม่ได้ ${fresh} อย่าง (คลังเต็ม หรือเกมห้ามย้าย)` : '', again ? `เกมไม่รับเหมือนรอบก่อน ${again} อย่าง` : '',
       r.found.length ? `เจอของใหม่ ${r.found.length} อย่าง ดูในแผง` : '',
-      r.unread ? `อ่านชื่อไม่ได้ ${r.unread} อย่าง` : '', r.cut ? 'ดูของในกระเป๋าได้ไม่ครบ' : '', r.paid ? 'ตั๋ว Kafra หมดแล้ว รอบนี้เสียค่าเปิดคลังเป็น Zeny' : '',
+      r.unread ? `อ่านชื่อไม่ได้ ${r.unread} อย่าง` : '', r.cut ? 'ดูของในกระเป๋าได้ไม่ครบ' : '', r.paid ? 'ตั๋ว Kafra หมด รอบนี้จ่ายค่าเปิดคลัง 60 Zeny' : '',
       r.stuck ? 'หน้าต่างของ Kafra ยังเปิดค้างอยู่ ปิดเองก่อน' : '',
     ].filter(Boolean);
   }
@@ -7151,11 +7184,11 @@
 
     async function through() {
       await until(() => up() !== 'odd', WAIT.game);
-      const first = up(); // the storage, open or about to open: closing and opening it again would cost another ticket
-      if (!['ticket', 'storage'].includes(first) && !(await shut())) return 'stuck';
+      const first = up(); // the storage, open or about to open: closing and opening it again would cost once more
+      if (!['ticket', 'fee', 'storage'].includes(first) && !(await shut())) return 'stuck';
       const failed = await dealer.open('storage');
       if (failed) return failed;
-      note({ paid: first !== 'storage' && !dealer.passed('ticket') });
+      note({ paid: dealer.passed('fee') });
       for (const tab of s.tabs) {
         const wrong = (await goTab(tab)) || (await sweep(tab));
         if (wrong) return wrong;
@@ -7173,7 +7206,7 @@
      *   put, refused: of items, or of what was met, {single, icon} = of which no name was shown; refused has again: it was barred,
      *   sure: there was room for it, and pic where there is no name; put has n: how many, null = not
      *   read; found: what is not among items, for stash.js's learn(); singles: single pieces not tapped, for only the names were asked for;
-     *   paid: there was no ticket left; cut: not all of the bag was seen; shot: a picture of what was on the screen when it went wrong
+     *   paid: there was no ticket left, so it cost 60 Zeny; cut: not all of the bag was seen; shot: a picture of what was on the screen when it went wrong
      */
     async function visit({ items, barred = [], put = true, gear = false, goes = (i) => i.pick !== 'leave' }) {
       const tabs = put && gear ? [...TABS, GEAR] : TABS; // nothing there has a name to be asked for
@@ -8630,13 +8663,13 @@
   const SAME = 3;                         // looks in a row that have to read the same
 
   /**
-   * @param {{storage:object, picture:Function, setConfig?:(change:object)=>void, settings?:()=>object, clock?:()=>number, readCount?:Function}} made
-   *   picture: screen.js's cropPicture; setConfig: changes a setting of the user's; settings: these, as they are now (config.js);
+   * @param {{storage:object, picture:Function, settings?:()=>object, clock?:()=>number, readCount?:Function}} made
+   *   picture: screen.js's cropPicture; settings: the user's, as they are now (config.js);
    *   readCount: mobilecount.js's, replaced by the tests only
    * @returns {(env:object)=>object} what mobilehunter.js wants as its `shop`; env: {screen, input, say, alive, where, camera, npc} as
    *   mobiledealer.js wants them
    */
-  function createMobileShop({ storage, picture, setConfig = () => {}, settings = () => ({}), clock = Date.now, readCount = (f, slot) => need('mobilecount').readCount(f, slot) }) {
+  function createMobileShop({ storage, picture, settings = () => ({}), clock = Date.now, readCount = (f, slot) => need('mobilecount').readCount(f, slot) }) {
     return ({ say, ...env }) => {
       const weight = need('weight'), watch = weight.createHeavyWatch(), { isHeavy } = weight;
       const buyer = need('mobilebuy').createMobileBuy(env), bag = need('mobilebag').createMobileBag(env);
@@ -8645,19 +8678,18 @@
       const refusals = need('refusals').createStore(storage, (err) => say(`จำของที่ Kafra ไม่รับไม่ได้ (${err.message})`));
       const sorter = need('sorter').createSorter({ storage, say, settings, stash: store, refusals });
 
-      /** One visit at the Kafra, wherever it was asked for: what it finds is remembered, and without tickets the bot goes there no more by itself. */
+      /** One visit at the Kafra, wherever it was asked for: what it finds is remembered. Without tickets it goes on, for 60 Zeny each time: the user's choice of 2026-12-28. */
       async function visitKafra({ put = true } = {}) {
         const r = await depositor.visit({ items: store.items(), barred: refusals.items(), put, gear: settings().depositGear !== false, goes: sorter.keeps });
         if (put) { sorter.went(r.put); refusals.went(r.put, r.refused, r.ok && !r.cut); }
         store.learn(r.found);
-        if (r.paid) setConfig({ depositWhenHeavy: false });
         return r;
       }
 
       /** As a stop of a trip (mobiletrip.js). */
       async function deposit() {
         const { notes, why } = need('mobiledeposit'), r = await visitKafra();
-        const told = [...notes(r), ...(r.paid ? ['จึงปิดการไปฝากเองไว้ก่อน ติ๊กเปิดใหม่ได้'] : [])].join(' ');
+        const told = notes(r).join(' ');
         return { ok: r.ok, ...(r.ok ? {} : { why: r.why === 'stopped' ? r.why : 'kafra', note: why(r.why) }), put: r.put.length, stuck: r.stuck, ...(told ? { told } : {}) };
       }
 
@@ -9021,12 +9053,12 @@
     }
 
     /** The next step of a trip, for a look at `f`. `names`: tells the map on the minimap. */
-    async function onTheWay({ trip, names }, f, { walked }) {
+    async function onTheWay({ trip, names }, f, { walked, hp }) {
       const name = names(f), jumped = Boolean(place && place.jumped());
       if (jumped) loads++;
       doubt = !name && (doubt || jumped);
       if (jumped && (!name || name === map.id)) place = W.createPlace();
-      await trip.step({ here, sure, name, doubt, loads, portals: map ? map.portals : [], route, walked });
+      await trip.step({ here, sure, name, doubt, loads, portals: map ? map.portals : [], route, walked, hp });
     }
 
     /** The settings of this hunt; those of the errands count as soon as they are set: a heavy bag is when the user is told of them. */
@@ -9180,10 +9212,19 @@
 
     /** To another map, and no farther. @returns {Promise<object>} how it ended, as navdesk.js wants it */
     async function travel({ nav, onStep, to }) {
-      const mine = run;
+      const mine = run, own = cfg;
+      let left = Infinity; // warps to go
+      /** Where the hunt is to begin one may be hit at once: nearly full from the map before it on. */
+      function count(s) {
+        left = s.total - s.done;
+        if (run === mine) cfg = left <= 1 && navLent.hunts(to) ? need('navdesk').brimCfg(own) : own;
+        onStep(s);
+      }
+      /** Would a potion do some good before the last warp? */
+      const thirsty = ({ hp }) => left === 1 && cfg !== own && hp !== null && 100 * hp < guard.forbid(cfg, clock()).hpPotionPct;
       enterMap(null); // which one we are on, the minimap has to tell
       await input.sleep(FIT_MS);
-      const trip = need('mobilenavi').createMobileNavi({ nav, to, onStep, push: pushStick, ask: order(mine), say, clock, enter: onto(nav) });
+      const trip = need('mobilenavi').createMobileNavi({ nav, to, onStep: count, thirsty, push: pushStick, ask: order(mine), say, clock, enter: onto(nav) });
       return (await follow(trip, nameMap, mine)) || trip.cut((await letGo(trip, mine, onto(nav))).why);
     }
 
@@ -9250,6 +9291,14 @@
     /** For what the panel starts and is not connected to a hunt. `what`: the errand's name; settings: only for the errand. */
     function lend(what, settings, walk) {
       let mine = 0, over = () => {};
+      /** @returns {boolean} false = a hunt was started meanwhile, and waited for this */
+      function done() {
+        over();
+        if (run !== mine) return false;
+        running = false;
+        ended = null;
+        return true;
+      }
       return Object.freeze({
         /** @returns {string|null} why not */
         begin() {
@@ -9265,13 +9314,10 @@
         },
         walk,
         stay: () => stay(mine),
-        end() {
-          over();
-          if (run !== mine) return; // a hunt was started meanwhile, and waits for this
-          running = false;
-          ended = null;
-          giveBack();
-        },
+        /** Has the user chosen this map to hunt on, and not pressed Stop? */
+        hunts: (to) => running && run === mine && loadConfig().mapId === to,
+        hunt() { if (done()) begin(); },
+        end() { if (done()) giveBack(); },
       });
     }
     /** The panel's errand to the Kafra; words: what it is called. */
@@ -9294,7 +9340,8 @@
       return { map: id, cell: at ? { x: at.x, y: at.y } : null };
     }
     // On a trip it never flees (a Butterfly Wing would take us home) and walks on without potions: to stand still is worse.
-    const navDesk = need('mobilenav').createMobileNavDesk({ maps: need('navmaps'), mobs: need('monsterdb').mobs, say: (m) => say(m), place: whereNow, lent: lend('เดินทาง', { fleePct: 0 }, travel) });
+    const navLent = lend('เดินทาง', { fleePct: 0 }, travel);
+    const navDesk = need('mobilenav').createMobileNavDesk({ maps: need('navmaps'), mobs: need('monsterdb').mobs, say: (m) => say(m), place: whereNow, lent: navLent });
 
     /** Everything as if there had been no hunt before. */
     function freshStart() {
@@ -9345,15 +9392,18 @@
       }
     }
 
+    /** The hunt, with the settings of now. @returns {Promise<void>|undefined} until it is over */
+    function begin() {
+      if (running) return undefined;
+      cfg = loadConfig();
+      navDesk.forget();
+      claim();
+      ended = hunt(run, ended);
+      return ended;
+    }
+
     return Object.freeze({
-      start() {
-        if (running) return undefined;
-        cfg = loadConfig();
-        navDesk.forget();
-        claim();
-        ended = hunt(run, ended);
-        return ended;
-      },
+      start: begin,
       stop() { running = false; stand(); },
       isRunning: () => running,
       stashDesk,
@@ -9455,7 +9505,7 @@
     [/^ซื้อยามาแล้ว/, 'ซื้อยาแล้ว กลับไม่ถึงทุ่ง'],
     [/กลับไม่ถึงทุ่ง/, 'กลับไม่ถึงทุ่ง'],
     [/ไปฝากของไม่สำเร็จ/, 'ไปฝากไม่สำเร็จ'],
-    [/ตั๋ว Kafra หมด/, 'ตั๋ว Kafra หมด'],
+    [/ตั๋ว Kafra หมด/, 'ตั๋วหมด จ่าย 60 Zeny'],
     [/ฝากไม่ได้ \d/, 'ฝากไม่ได้บางอย่าง'],
     [/^น้ำหนักยังเกิน/, 'ยังหนักเกิน 50%'],
     [/^จำ.*ไม่ได้ \(/, 'จำที่เลือกไว้ไม่ได้'],
@@ -9905,12 +9955,12 @@
   function mountStash(hunter, { loadConfig, run, shotLinks }) {
     const P = root.RB.panelparts, { el, COLOUR: C } = P, desk = hunter.stashDesk;
     const node = el('div', 'display:flex;flex-direction:column;gap:8px');
-    const put = P.wordButton('box', 'ฝากทั้งหมด', `เดินไปฝากของที่ Kafra เดี๋ยวนี้ ฝากทั้งกอง\n${STAYS}\nใช้ตั๋ว Kafra 1 ใบ ถ้าตั๋วหมดเกมคิดเป็น Zeny`, { back: C.on, ink: C.onInk });
-    const look = P.wordButton('list', 'อ่านของ (ตั๋ว 1 ใบ)', 'เดินไปหา Kafra เปิดคลัง อ่านชื่อของทุกกอง แล้วปิด ยังไม่ฝากอะไร\nเปิดคลังใช้ตั๋ว Kafra ครั้งละ 1 ใบ ถ้าตั๋วหมดเกมคิดเป็น Zeny');
+    const put = P.wordButton('box', 'ฝากทั้งหมด', `เดินไปฝากของที่ Kafra เดี๋ยวนี้ ฝากทั้งกอง\n${STAYS}\nใช้ตั๋ว Kafra 1 ใบ ถ้าตั๋วหมดจ่าย 60 Zeny แทน`, { back: C.on, ink: C.onInk });
+    const look = P.wordButton('list', 'อ่านของ (ตั๋ว 1 ใบ)', 'เดินไปหา Kafra เปิดคลัง อ่านชื่อของทุกกอง แล้วปิด ยังไม่ฝากอะไร\nเปิดคลังใช้ตั๋ว Kafra ครั้งละ 1 ใบ ถ้าตั๋วหมดจ่าย 60 Zeny แทน');
     const buttons = el('div', 'display:flex;flex-wrap:wrap;gap:6px');
     buttons.append(put.btn, look.btn);
     const ticks = [
-      P.tickRow(hunter, loadConfig, { key: 'depositWhenHeavy', text: 'หนักเกิน 50% ไปฝากเอง', title: `น้ำหนักเกิน 50% ให้บอทเดินไปฝากของที่ Kafra แล้วกลับมาล่าที่เดิม\n${STAYS}\nใช้ตั๋วครั้งละ 1 ใบ ตั๋วหมดเมื่อไรบอทปิดช่องนี้ให้` }),
+      P.tickRow(hunter, loadConfig, { key: 'depositWhenHeavy', text: 'หนักเกิน 50% ไปฝากเอง', title: `น้ำหนักเกิน 50% ให้บอทเดินไปฝากของที่ Kafra แล้วกลับมาล่าที่เดิม\n${STAYS}\nใช้ตั๋วครั้งละ 1 ใบ ถ้าตั๋วหมดจ่ายครั้งละ 60 Zeny แทน` }),
       P.tickRow(hunter, loadConfig, { key: 'depositGear', text: 'ฝากอุปกรณ์ที่ไม่ได้ใส่ด้วย', title: 'ฝากอาวุธและชุดเกราะที่อยู่ในกระเป๋าด้วย ที่ใส่อยู่ไม่โดน' }),
     ];
     const switches = el('div'), note = el('div', `color:${C.warn}`), shots = el('div');
@@ -10203,7 +10253,7 @@
     const desk = hunter.navDesk, maps = desk.list();
     const button = P.iconButton('route', 'เดินไปแมพอื่น'), menu = el('div');
     const far = el('div', 'min-height:18px'), danger = el('div', `min-height:18px;color:${C.warn}`);
-    const go = P.wordButton('walk', 'เริ่มเดิน', 'เริ่มเดินไปแมพที่เลือก ไม่ตีมอนระหว่างทาง', { back: C.on, ink: C.onInk });
+    const go = P.wordButton('walk', 'เริ่มเดิน', 'เริ่มเดินไปแมพที่เลือก ไม่ตีมอนระหว่างทาง ถ้าเป็นแมพล่าที่ตั้งไว้ ถึงแล้วเริ่มล่าเลย', { back: C.on, ink: C.onInk });
     const list = root.RB.maplist.mountMapList({
       maps, picture, hint: 'ค้นชื่อแมพ', height: HEIGHT, onPress: choose, titleOf: (m) => `เดินไป ${m.name} (${m.id})`,
       groups: (hits) => KINDS.map(([kind, title]) => [title, hits.filter((m) => m.kind === kind)]),
@@ -10458,8 +10508,15 @@
    */
   function createInstance(bot, { save, loadConfig, dark = null, tell = () => {} }) {
     let asked = false;
+    /** A trip may end in a hunt, which begins without start(): once it is under way, the last stop is history. */
+    function goTo(to) {
+      const over = bot.navDesk.go(to);
+      if (bot.isRunning()) asked = false;
+      return over;
+    }
     return Object.freeze({
       ...bot,
+      navDesk: bot.navDesk && Object.freeze({ ...bot.navDesk, go: goTo }),
       start() {
         const dead = dark && dark.message();
         if (dead) { tell(dead); return undefined; } // nothing to be seen or pressed any more
@@ -10488,7 +10545,7 @@
     const bot = RB.mobilehunter.createMobileHunter({
       screen: RB.screen.createScreen(canvas), input: RB.input.createInput(canvas, { sleep: awake.sleep }), loadConfig, view, awake, onStatus: (m, s) => setStatus(m, s),
       eyes: (how) => RB.mobileeyes.createMobileEyes({ canvas, ...how }),
-      shop: RB.mobiledesk.createMobileShop({ storage: localStorage, picture: RB.screen.cropPicture, setConfig: (change) => instance.setConfig(change), settings: loadConfig }),
+      shop: RB.mobiledesk.createMobileShop({ storage: localStorage, picture: RB.screen.cropPicture, settings: loadConfig }),
     });
     const tell = (m) => setStatus(m, bot.stats());
     const dark = RB.dark = RB.blackout.createBlackout({ win: window, canvas, storage: localStorage, before: RB.dark, onLost: (m) => { tell(m); instance.stop(); } });
